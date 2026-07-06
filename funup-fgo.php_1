@@ -1,0 +1,1494 @@
+<?php
+/**
+ * Plugin Name: FUNUP FGO
+ * Description: FUNUP Guide Operations - LINE/メール/申込対応支援システム
+ * Version: 0.1.0
+ * Author: FUNUP Nature
+ */
+
+if (!defined('ABSPATH')) {
+    exit;
+}
+
+/**
+ * REST API
+ */
+add_action('rest_api_init', function () {
+
+    register_rest_route('funup-fgo/v1', '/ingest', [
+        'methods'  => 'POST',
+        'permission_callback' => '__return_true',
+        'callback' => function($request) {
+
+            global $wpdb;
+
+            $payload = $request->get_json_params();
+
+            $event   = $payload['events'][0] ?? [];
+            $source  = $event['source'] ?? [];
+            $message = $event['message'] ?? [];
+
+            $group_id = $source['groupId'] ?? null;
+            $user_id  = $source['userId'] ?? null;
+
+            $conversation_key = null;
+            if ($group_id || $user_id) {
+                $conversation_key = ($group_id ?: '-') . ':' . ($user_id ?: '-');
+            }
+
+	    $ai_draft_text = '';
+
+            $wpdb->insert(
+                'funup_fgo_raw_events',
+                [
+                    'source'           => 'line',
+                    'received_at'      => current_time('mysql'),
+                    'event_type'       => $event['type'] ?? '',
+                    'group_id'         => $group_id,
+                    'user_id'          => $user_id,
+                    'conversation_key' => $conversation_key,
+                    'message_text'     => $message['text'] ?? null,
+                    'payload_json'     => wp_json_encode($payload, JSON_UNESCAPED_UNICODE)
+                ],
+                [
+                    '%s',
+                    '%s',
+                    '%s',
+                    '%s',
+                    '%s',
+                    '%s',
+                    '%s',
+                    '%s'
+                ]
+            );
+
+$raw_event_id = $wpdb->insert_id;
+
+if ($conversation_key && !empty($message['text'])) {
+
+
+$display_name = $user_id;
+
+if ($user_id) {
+    $name_row = $wpdb->get_row(
+        $wpdb->prepare(
+            "
+            SELECT display_name
+            FROM funup_fgo_line_users
+            WHERE line_user_id = %s
+            LIMIT 1
+            ",
+            $user_id
+        ),
+        ARRAY_A
+    );
+
+    if ($name_row && !empty($name_row['display_name'])) {
+        $display_name = $name_row['display_name'];
+    } else {
+        $profile = funup_fgo_fetch_line_group_member_profile($group_id, $user_id);
+
+        if ($profile && !empty($profile['display_name'])) {
+            $display_name = $profile['display_name'];
+
+            $wpdb->insert(
+                'funup_fgo_line_users',
+                [
+                    'line_user_id' => $user_id,
+                    'display_name' => $profile['display_name'],
+                    'picture_url'  => $profile['picture_url'] ?? null,
+                    'note'         => 'LINEプロフィール自動取得'
+                ],
+                [
+                    '%s',
+                    '%s',
+                    '%s',
+                    '%s'
+                ]
+            );
+        }
+    }
+}
+
+    $existing = $wpdb->get_var(
+        $wpdb->prepare(
+            "
+            SELECT conversation_key
+            FROM funup_fgo_threads
+            WHERE conversation_key = %s
+            ",
+            $conversation_key
+        )
+    );
+
+    if ($existing) {
+
+        $wpdb->query(
+            $wpdb->prepare(
+                "
+                UPDATE funup_fgo_threads
+                SET
+                    display_name = %s,
+                    last_message_at = %s,
+                    last_message_text = %s,
+                    status = 'new',
+                    unread_count = unread_count + 1,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE conversation_key = %s
+                ",
+                $display_name,
+                current_time('mysql'),
+                $message['text'],
+                $conversation_key
+            )
+        );
+
+    } else {
+        $wpdb->insert(
+            'funup_fgo_threads',
+            [
+                'conversation_key'   => $conversation_key,
+                'display_name'       => $display_name ?: '不明',
+                'last_message_at'    => current_time('mysql'),
+                'last_message_text'  => $message['text'],
+                'status'             => 'new',
+                'unread_count'       => 1
+            ],
+            [
+                '%s',
+                '%s',
+                '%s',
+                '%s',
+                '%s',
+                '%d'
+            ]
+        );
+    }
+}
+
+return [
+    'ok' => true,
+    'id' => $raw_event_id
+];
+        }
+    ]);
+
+    register_rest_route('funup-fgo/v1', '/events', [
+        'methods'  => 'GET',
+        'permission_callback' => '__return_true',
+        'callback' => function($request) {
+
+            global $wpdb;
+
+            $limit = (int) $request->get_param('limit');
+            if ($limit <= 0 || $limit > 100) {
+                $limit = 20;
+            }
+
+            $rows = $wpdb->get_results(
+                $wpdb->prepare(
+                    "
+                    SELECT
+                        id,
+                        source,
+                        received_at,
+                        event_type,
+                        group_id,
+                        user_id,
+                        conversation_key,
+                        message_text,
+                        created_at
+                    FROM funup_fgo_raw_events
+                    ORDER BY id DESC
+                    LIMIT %d
+                    ",
+                    $limit
+                ),
+                ARRAY_A
+            );
+
+            return [
+                'ok' => true,
+                'count' => count($rows),
+                'events' => $rows
+            ];
+        }
+    ]);
+
+});
+
+/**
+ * Admin menu
+ */
+add_action('admin_menu', function () {
+    add_menu_page(
+        'FGO',
+        'FGO',
+        'manage_options',
+        'funup-fgo-threads',
+        'funup_fgo_render_threads_page',
+        'dashicons-format-chat',
+        26
+    );
+
+    add_submenu_page(
+        'funup-fgo-threads',
+        'FGO会話一覧',
+        '会話一覧',
+        'manage_options',
+        'funup-fgo-threads',
+        'funup_fgo_render_threads_page'
+    );
+
+    add_submenu_page(
+        'funup-fgo-threads',
+        'FGO受信ログ',
+        '受信ログ',
+        'manage_options',
+        'funup-fgo-logs',
+        'funup_fgo_render_logs_page'
+    );
+
+    add_submenu_page(
+    null,
+    'FGO会話詳細',
+    'FGO会話詳細',
+    'manage_options',
+    'funup-fgo-thread-detail',
+    'funup_fgo_render_thread_detail_page'
+    );
+
+});
+
+
+/**
+ * Admin page
+ */
+function funup_fgo_render_logs_page() {
+    global $wpdb;
+
+    $rows = $wpdb->get_results(
+        "
+        SELECT
+            r.id,
+            r.received_at,
+            r.message_text,
+            r.payload_json,
+            r.user_id,
+            u.display_name
+        FROM funup_fgo_raw_events r
+        LEFT JOIN funup_fgo_line_users u
+            ON r.user_id = u.line_user_id
+        WHERE
+            r.message_text IS NOT NULL
+            AND r.message_text <> ''
+        ORDER BY r.id DESC
+        LIMIT 100
+        ",
+        ARRAY_A
+    );
+
+    echo '<div class="wrap">';
+    echo '<h1>FGO受信ログ</h1>';
+
+    echo '<table class="widefat fixed striped">';
+    echo '<thead>';
+    echo '<tr>';
+    echo '<th style="width:100px;">受信時刻</th>';
+    echo '<th style="width:160px;">送信者</th>';
+    echo '<th>メッセージ</th>';
+    echo '</tr>';
+    echo '</thead>';
+    echo '<tbody>';
+
+    foreach ($rows as $row) {
+        $time = mysql2date('Y-m-d H:i', $row['received_at']);
+        $message = $row['message_text'];
+
+        $sender = $row['display_name'];
+        if (!$sender) {
+            $sender = $row['user_id'] ?: '不明';
+        }
+
+        $pretty_json = $row['payload_json'];
+        $decoded = json_decode($row['payload_json'], true);
+        if (json_last_error() === JSON_ERROR_NONE) {
+            $pretty_json = wp_json_encode(
+                $decoded,
+                JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT
+            );
+        }
+
+        echo '<tr>';
+        echo '<td>' . esc_html($time) . '</td>';
+        echo '<td>' . esc_html($sender) . '</td>';
+
+        echo '<td>';
+        echo esc_html($message);
+
+        echo '<details style="margin-top:8px;">';
+        echo '<summary style="cursor:pointer;color:#2271b1;">詳細</summary>';
+        echo '<pre style="white-space:pre-wrap;font-size:12px;background:#f6f7f7;padding:10px;margin-top:8px;max-height:360px;overflow:auto;">';
+        echo esc_html($pretty_json);
+        echo '</pre>';
+        echo '</details>';
+
+        echo '</td>';
+        echo '</tr>';
+    }
+
+    echo '</tbody>';
+    echo '</table>';
+    echo '</div>';
+}
+
+
+
+function funup_fgo_render_threads_page() {
+    global $wpdb;
+
+    $rows = $wpdb->get_results(
+        "
+        SELECT
+            t.conversation_key,
+            t.display_name,
+            t.last_message_at,
+            t.last_message_text,
+            t.status,
+            t.unread_count,
+
+        (
+            SELECT MAX(e.received_at)
+            FROM funup_fgo_raw_events e
+            WHERE e.conversation_key = t.conversation_key
+              AND e.source <> 'line_out'
+        ) AS last_in_at,
+        (
+            SELECT MAX(e.received_at)
+            FROM funup_fgo_raw_events e
+            WHERE e.conversation_key = t.conversation_key
+              AND e.source = 'line_out'
+	) AS last_out_at
+
+        FROM funup_fgo_threads t
+        ORDER BY t.last_message_at DESC
+        LIMIT 100
+        ",
+        ARRAY_A
+    );
+
+    echo '<div class="wrap">';
+    echo '<h1>FGO会話一覧</h1>';
+
+    echo '<style>
+    .funup-fgo-thread {
+        max-width: 900px;
+        margin: 10px 0;
+        padding: 14px 16px;
+        background: #fff;
+        border-left: 4px solid #ccd0d4;
+        box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+    }
+    .funup-fgo-thread.unread {
+        border-left-color: #d63638;
+        background: #fffafa;
+    }
+    .funup-fgo-thread-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-bottom: 6px;
+    }
+    .funup-fgo-thread-name {
+        font-size: 16px;
+        font-weight: 700;
+    }
+    .funup-fgo-thread-time {
+        color: #666;
+        font-size: 12px;
+    }
+    .funup-fgo-thread-message {
+        font-size: 14px;
+        line-height: 1.6;
+        color: #333;
+    }
+    .funup-fgo-thread-meta {
+        margin-top: 8px;
+        color: #777;
+        font-size: 12px;
+    }
+    .funup-fgo-badge {
+        display: inline-block;
+        min-width: 20px;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: #d63638;
+        color: #fff;
+        font-size: 12px;
+        text-align: center;
+        margin-right: 6px;
+    }
+    .funup-fgo-status {
+        display: inline-block;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: #f0f0f1;
+        color: #555;
+        font-size: 12px;
+    }
+.funup-fgo-status.new {
+    background: #d63638;
+    color: #fff;
+}
+.funup-fgo-status.open {
+    background: #2271b1;
+    color: #fff;
+}
+.funup-fgo-status.waiting {
+    background: #f0b849;
+    color: #1d2327;
+}
+.funup-fgo-status.closed {
+    background: #dcdcde;
+    color: #50575e;
+}
+    </style>';
+
+    foreach ($rows as $row) {
+        $time = mysql2date('Y-m-d H:i', $row['last_message_at']);
+        $unread = (int) $row['unread_count'];
+        $is_unread = $unread > 0;
+
+        $detail_url = admin_url(
+            'admin.php?page=funup-fgo-thread-detail&conversation_key=' . rawurlencode($row['conversation_key'])
+        );
+
+        $name = $row['display_name'] ?: '不明';
+        $message = $row['last_message_text'] ?: '（本文なし）';
+
+	$status_labels = [
+            'new'     => '新着',
+            'open'    => '対応中',
+            'waiting' => '返信待ち',
+            'closed'  => '完了',
+        ];
+
+        $status_classes = [
+            'new'     => 'new',
+            'open'    => 'open',
+            'waiting' => 'waiting',
+            'closed'  => 'closed',
+        ];
+
+        $status = $row['status'] ?: 'new';
+        $status_label = $status_labels[$status] ?? $status;
+        $status_class = $status_classes[$status] ?? 'open';
+
+
+        echo '<div class="funup-fgo-thread' . ($is_unread ? ' unread' : '') . '">';
+
+        echo '<div class="funup-fgo-thread-header">';
+
+        echo '<div class="funup-fgo-thread-name">';
+        if ($is_unread) {
+            echo '<span class="funup-fgo-badge">' . esc_html($unread) . '</span>';
+        }
+        echo '<a href="' . esc_url($detail_url) . '">' . esc_html($name) . '</a>';
+        echo '</div>';
+
+        echo '<div class="funup-fgo-thread-time">' . esc_html($time) . '</div>';
+
+        echo '</div>';
+
+        echo '<div class="funup-fgo-thread-message">';
+        echo esc_html($message);
+        echo '</div>';
+
+	$last_in  = $row['last_in_at']  ? mysql2date('Y-m-d H:i', $row['last_in_at'])  : '-';
+	$last_out = $row['last_out_at'] ? mysql2date('Y-m-d H:i', $row['last_out_at']) : '-';
+
+echo '<div class="funup-fgo-thread-meta">';
+echo '<span class="funup-fgo-status ' . esc_attr($status_class) . '">';
+echo esc_html($status_label);
+echo '</span>';
+
+echo '<div style="margin-top:6px; line-height:1.6;">';
+echo '最終受信：' . esc_html($last_in) . '<br>';
+echo '最終送信：' . esc_html($last_out);
+echo '</div>';
+
+echo '</div>';
+
+        echo '</div>';
+    }
+
+    echo '</div>';
+}
+
+
+function funup_fgo_render_thread_detail_page() {
+    global $wpdb;
+
+    $conversation_key = isset($_GET['conversation_key'])
+        ? sanitize_text_field(wp_unslash($_GET['conversation_key']))
+        : '';
+
+    if (!$conversation_key) {
+        echo '<div class="wrap"><h1>FGO会話詳細</h1><p>conversation_key が指定されていません。</p></div>';
+        return;
+    }
+
+    $scroll_target = '';
+    $top_notice_html = '';
+    $reply_notice_html = '';
+    $notes_notice_html = '';
+
+    if (
+        isset($_POST['funup_fgo_update_status']) &&
+        check_admin_referer('funup_fgo_update_status')
+    ) {
+        $new_status = sanitize_text_field(wp_unslash($_POST['status'] ?? ''));
+        $allowed_statuses = ['new', 'open', 'waiting', 'closed'];
+
+        if (in_array($new_status, $allowed_statuses, true)) {
+            $wpdb->update(
+                'funup_fgo_threads',
+                ['status' => $new_status],
+                ['conversation_key' => $conversation_key],
+                ['%s'],
+                ['%s']
+            );
+
+            $top_notice_html = '<div class="notice notice-success"><p>状態を更新しました。</p></div>';
+        }
+    }
+
+if (
+    isset($_POST['fgo_save_note']) &&
+    check_admin_referer('fgo_save_note')
+) {
+    $scroll_target = 'fgo-notes';
+
+    $note_text = trim(
+        wp_unslash($_POST['note_text'] ?? '')
+    );
+
+    if ($note_text !== '') {
+
+        $wpdb->insert(
+            'funup_fgo_notes',
+            [
+                'conversation_key' => $conversation_key,
+                'note_text'        => $note_text,
+                'created_at'       => current_time('mysql'),
+            ],
+            [
+                '%s',
+                '%s',
+                '%s',
+            ]
+        );
+
+        $notes_notice_html = '<div class="notice notice-success"><p>メモを保存しました。</p></div>';
+    } else {
+        $notes_notice_html = '<div class="notice notice-error"><p>メモ内容が空です。</p></div>';
+    }
+}
+
+
+if (
+    isset($_POST['fgo_update_note']) &&
+    check_admin_referer('fgo_update_note')
+) {
+    $scroll_target = 'fgo-notes';
+
+    $note_id = (int) ($_POST['note_id'] ?? 0);
+    $note_text = trim(wp_unslash($_POST['note_text'] ?? ''));
+
+    if ($note_id > 0 && $note_text !== '') {
+        $wpdb->query(
+            $wpdb->prepare(
+                "
+                UPDATE funup_fgo_notes
+                SET
+                    note_text = %s,
+                    updated_at = %s
+                WHERE
+                    id = %d
+                    AND conversation_key = %s
+                    AND deleted_at IS NULL
+                ",
+                $note_text,
+                current_time('mysql'),
+                $note_id,
+                $conversation_key
+            )
+        );
+
+        $notes_notice_html = '<div class="notice notice-success"><p>メモを更新しました。</p></div>';
+    } else {
+        $notes_notice_html = '<div class="notice notice-error"><p>メモを更新できませんでした。メモ内容を確認してください。</p></div>';
+    }
+}
+
+
+if (
+    isset($_POST['fgo_delete_note']) &&
+    check_admin_referer('fgo_delete_note')
+) {
+    $scroll_target = 'fgo-notes';
+	
+    $note_id = (int) ($_POST['note_id'] ?? 0);
+
+    if ($note_id > 0) {
+        $wpdb->query(
+            $wpdb->prepare(
+                "
+                UPDATE funup_fgo_notes
+                SET deleted_at = %s
+                WHERE
+                    id = %d
+                    AND conversation_key = %s
+                    AND deleted_at IS NULL
+                ",
+                current_time('mysql'),
+                $note_id,
+                $conversation_key
+            )
+        );
+
+        $notes_notice_html = '<div class="notice notice-success"><p>メモを削除しました。</p></div>';
+    } else {
+        $notes_notice_html = '<div class="notice notice-error"><p>メモを削除できませんでした。</p></div>';
+    }
+}
+
+
+if (
+    isset($_POST['fgo_save_reply']) &&
+    check_admin_referer('fgo_reply_form')
+) {
+    $scroll_target = 'fgo-reply';
+
+    $reply_text = funup_fgo_normalize_message_text(
+        wp_unslash($_POST['reply_text'] ?? '')
+    );
+
+    if ($reply_text === '') {
+        $wpdb->delete(
+            'funup_fgo_replies',
+            [
+                'conversation_key' => $conversation_key,
+                'status'           => 'draft',
+            ],
+            [
+                '%s',
+                '%s',
+            ]
+        );
+
+        $reply_notice_html = '<div class="notice notice-success"><p>下書きをクリアしました。</p></div>';
+
+    } else {
+        $existing_draft_id = $wpdb->get_var(
+            $wpdb->prepare(
+                "
+                SELECT id
+                FROM funup_fgo_replies
+                WHERE conversation_key = %s
+                  AND status = 'draft'
+                ORDER BY id DESC
+                LIMIT 1
+                ",
+                $conversation_key
+            )
+        );
+
+        if ($existing_draft_id) {
+            $wpdb->update(
+                'funup_fgo_replies',
+                [
+                    'reply_text' => $reply_text,
+                ],
+                [
+                    'id' => $existing_draft_id,
+                ],
+                [
+                    '%s',
+                ],
+                [
+                    '%d',
+                ]
+            );
+        } else {
+            $wpdb->insert(
+                'funup_fgo_replies',
+                [
+                    'conversation_key' => $conversation_key,
+                    'reply_text'       => $reply_text,
+                    'status'           => 'draft',
+                ],
+                [
+                    '%s',
+                    '%s',
+                    '%s',
+                ]
+            );
+        }
+
+        $reply_notice_html = '<div class="notice notice-success"><p>下書きを保存しました。</p></div>';
+    }
+}
+
+
+if (
+    isset($_POST['fgo_ai_reply']) &&
+    check_admin_referer('fgo_ai_reply')
+) {
+    $scroll_target = 'fgo-reply';
+
+    $prompt_text = funup_fgo_build_ai_reply_prompt($conversation_key);
+
+    if (!defined('FUNUP_FGO_AI_REPLY_API_URL')) {
+        $reply_notice_html = '<div class="notice notice-error"><p>AI返信API URLが未設定です。</p></div>';
+    } else {
+        $response = wp_remote_post(
+            FUNUP_FGO_AI_REPLY_API_URL,
+            [
+                'timeout' => 20,
+                'headers' => [
+                    'Content-Type' => 'application/json',
+                ],
+                'body' => wp_json_encode(
+                    [
+                        'prompt' => $prompt_text,
+                    ],
+                    JSON_UNESCAPED_UNICODE
+                ),
+            ]
+        );
+
+        if (is_wp_error($response)) {
+            $reply_notice_html = '<div class="notice notice-error"><p>AI返信案の作成に失敗しました: '
+                . esc_html($response->get_error_message())
+                . '</p></div>';
+        } else {
+            $code = wp_remote_retrieve_response_code($response);
+            $body = json_decode(wp_remote_retrieve_body($response), true);
+
+
+	    if (
+    $code >= 200 &&
+    $code < 300 &&
+    !empty($body['draft'])
+) {
+
+    $ai_draft_text = funup_fgo_normalize_message_text($body['draft']);
+    $reply_notice_html = '<div class="notice notice-success"><p>AI返信案を作成しました。</p></div>';
+
+} else {
+
+    $error_message =
+        $body['error']
+        ?? ('HTTP ' . $code);
+
+    error_log(
+        '[FGO-AI] '
+        . $conversation_key
+        . ' '
+        . $error_message
+    );
+
+    $reply_notice_html = '<div class="notice notice-error"><p>'
+        . 'AI返信案の作成に失敗しました。'
+        . '<br>'
+        . esc_html($error_message)
+        . '</p></div>';
+}
+
+            }
+        }
+    }
+
+
+    if (
+        isset($_POST['fgo_send_reply']) &&
+        check_admin_referer('fgo_reply_form')
+    ) {
+        $scroll_target = 'fgo-reply';
+	$reply_text = funup_fgo_normalize_message_text(
+            wp_unslash($_POST['reply_text'] ?? '')
+        );
+
+        if ($reply_text === '') {
+            $reply_notice_html = '<div class="notice notice-error"><p>送信内容が空です。</p></div>';
+        } else {
+            $to_user_id = null;
+            $parts = explode(':', $conversation_key);
+            if (count($parts) === 2) {
+                $to_user_id = $parts[1];
+            }
+
+            if ($to_user_id && defined('FUNUP_FGO_LINE_SEND_API_URL')) {
+                $response = wp_remote_post(
+                    FUNUP_FGO_LINE_SEND_API_URL,
+                    [
+                        'timeout' => 10,
+                        'headers' => [
+                            'Content-Type' => 'application/json',
+                        ],
+                        'body' => wp_json_encode(
+                            [
+                                'to'   => $to_user_id,
+                                'text' => $reply_text,
+                            ],
+                            JSON_UNESCAPED_UNICODE
+                        ),
+                    ]
+                );
+
+                if (is_wp_error($response)) {
+                    $reply_notice_html = '<div class="notice notice-error"><p>LINE送信に失敗しました: '
+                        . esc_html($response->get_error_message())
+                        . '</p></div>';
+                } else {
+                    $code = wp_remote_retrieve_response_code($response);
+
+                    if ($code >= 200 && $code < 300) {
+                        $wpdb->insert(
+                            'funup_fgo_replies',
+                            [
+                                'conversation_key' => $conversation_key,
+                                'reply_text'       => $reply_text,
+                                'status'           => 'sent',
+                            ],
+                            ['%s', '%s', '%s']
+                        );
+
+                        $wpdb->delete(
+                            'funup_fgo_replies',
+                            [
+                                'conversation_key' => $conversation_key,
+                                'status'           => 'draft',
+                            ],
+                            ['%s', '%s']
+                        );
+
+                        $wpdb->insert(
+                            'funup_fgo_raw_events',
+                            [
+                                'source'           => 'line_out',
+                                'received_at'      => current_time('mysql'),
+                                'event_type'       => 'message',
+                                'group_id'         => null,
+                                'user_id'          => $to_user_id,
+                                'conversation_key' => $conversation_key,
+                                'message_text'     => $reply_text,
+                                'payload_json'     => wp_json_encode(
+                                    [
+                                        'direction' => 'outbound',
+                                        'to'        => $to_user_id,
+                                        'text'      => $reply_text,
+                                    ],
+                                    JSON_UNESCAPED_UNICODE
+                                ),
+                            ],
+                            ['%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s']
+                        );
+
+                        $wpdb->update(
+                            'funup_fgo_threads',
+                            [
+                                'status'            => 'waiting',
+                                'last_message_at'   => current_time('mysql'),
+                                'last_message_text' => $reply_text,
+                            ],
+                            ['conversation_key' => $conversation_key],
+                            ['%s', '%s', '%s'],
+                            ['%s']
+                        );
+
+                        $reply_notice_html = '<div class="notice notice-success"><p>LINE送信しました。</p></div>';
+                    } else {
+                        $body = wp_remote_retrieve_body($response);
+                        $reply_notice_html = '<div class="notice notice-error"><p>LINE送信に失敗しました。HTTP '
+                            . esc_html($code)
+                            . ' '
+                            . esc_html($body)
+                            . '</p></div>';
+                    }
+                }
+            } else {
+                $reply_notice_html = '<div class="notice notice-error"><p>送信先 userId または送信API URL が取得できません。</p></div>';
+            }
+        }
+    }
+
+    $wpdb->query(
+        $wpdb->prepare(
+            "
+            UPDATE funup_fgo_threads
+            SET
+                unread_count = 0,
+                status = CASE
+                    WHEN status = 'new'
+                    THEN 'open'
+                    ELSE status
+                END
+            WHERE conversation_key = %s
+            ",
+            $conversation_key
+        )
+    );
+
+    $thread = $wpdb->get_row(
+        $wpdb->prepare(
+            "
+            SELECT
+                conversation_key,
+                display_name,
+                last_message_at,
+                last_message_text,
+                status,
+                unread_count
+            FROM funup_fgo_threads
+            WHERE conversation_key = %s
+            ",
+            $conversation_key
+        ),
+        ARRAY_A
+    );
+
+    $rows = $wpdb->get_results(
+        $wpdb->prepare(
+            "
+            SELECT
+                id,
+                source,
+                received_at,
+                message_text,
+                payload_json
+            FROM funup_fgo_raw_events
+            WHERE
+                conversation_key = %s
+                AND message_text IS NOT NULL
+                AND message_text <> ''
+            ORDER BY received_at ASC, id ASC
+            ",
+            $conversation_key
+        ),
+        ARRAY_A
+    );
+
+    $notes = $wpdb->get_results(
+        $wpdb->prepare(
+            "
+            SELECT *
+            FROM funup_fgo_notes
+            WHERE conversation_key = %s
+              AND deleted_at IS NULL
+            ORDER BY created_at DESC
+            ",
+            $conversation_key
+        ),
+        ARRAY_A
+    );
+
+    $current_draft = $wpdb->get_row(
+        $wpdb->prepare(
+            "
+            SELECT *
+            FROM funup_fgo_replies
+            WHERE conversation_key = %s
+              AND status = 'draft'
+            ORDER BY id DESC
+            LIMIT 1
+            ",
+            $conversation_key
+        ),
+        ARRAY_A
+    );
+
+    echo '<div class="wrap">';
+    echo '<h1>FGO会話詳細</h1>';
+    echo $top_notice_html;
+    echo '<p><a href="' . esc_url(admin_url('admin.php?page=funup-fgo-threads')) . '">← 会話一覧へ戻る</a></p>';
+
+    if ($thread) {
+        $status_labels = [
+            'new'     => '新着',
+            'open'    => '対応中',
+            'waiting' => '返信待ち',
+            'closed'  => '完了',
+        ];
+        $status_label = $status_labels[$thread['status']] ?? $thread['status'];
+
+        echo '<p><strong>相手：</strong>' . esc_html($thread['display_name'] ?: '不明') . '</p>';
+        echo '<p><strong>状態：</strong>' . esc_html($status_label) . '</p>';
+
+        echo '<form method="post" style="margin:12px 0;">';
+        wp_nonce_field('funup_fgo_update_status');
+        echo '<input type="hidden" name="funup_fgo_update_status" value="1">';
+        echo '<label for="funup-fgo-status"><strong>状態変更：</strong></label> ';
+        echo '<select id="funup-fgo-status" name="status">';
+        foreach ($status_labels as $value => $label) {
+            echo '<option value="' . esc_attr($value) . '" ' . selected($thread['status'], $value, false) . '>';
+            echo esc_html($label);
+            echo '</option>';
+        }
+        echo '</select> ';
+        echo '<button type="submit" class="button button-primary">更新</button>';
+        echo '</form>';
+
+        echo '<p><strong>未読：</strong>' . esc_html($thread['unread_count']) . '</p>';
+    }
+
+    echo '<style>
+    .funup-fgo-history-item {
+        max-width: 900px;
+        margin: 12px 0;
+        padding: 12px 14px;
+        border: 1px solid #dcdcde;
+        border-left: 4px solid #8c8f94;
+        background: #fff;
+    }
+    .funup-fgo-history-item.outbound {
+        border-left-color: #2271b1;
+        background: #f6fbff;
+    }
+    .funup-fgo-history-meta {
+        font-size: 12px;
+        color: #646970;
+        margin-bottom: 8px;
+    }
+    .funup-fgo-history-label {
+        display: inline-block;
+        font-weight: 700;
+        margin-right: 10px;
+    }
+    .funup-fgo-history-label.outbound {
+        color: #2271b1;
+    }
+    .funup-fgo-history-body {
+        font-size: 14px;
+        line-height: 1.7;
+        white-space: pre-wrap;
+    }
+    </style>';
+
+    echo '<hr style="margin:20px 0;">';
+    echo '<h2>メッセージ履歴 (' . count($rows) . '件)</h2>';
+
+    foreach ($rows as $row) {
+        $datetime = mysql2date('Y-m-d H:i', $row['received_at']);
+
+        switch ($row['source']) {
+            case 'line_out':
+                $label = 'LINE送信';
+                $is_outbound = true;
+                break;
+            case 'line':
+                $label = 'LINE受信';
+                $is_outbound = false;
+                break;
+            default:
+                $label = $row['source'] ?: '不明';
+                $is_outbound = false;
+                break;
+        }
+
+        $pretty_json = $row['payload_json'];
+        $decoded = json_decode($row['payload_json'], true);
+        if (json_last_error() === JSON_ERROR_NONE) {
+            $pretty_json = wp_json_encode(
+                $decoded,
+                JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT
+            );
+        }
+
+        echo '<div class="funup-fgo-history-item' . ($is_outbound ? ' outbound' : '') . '">';
+        echo '<div class="funup-fgo-history-meta">';
+        echo '<span class="funup-fgo-history-label' . ($is_outbound ? ' outbound' : '') . '">';
+        echo esc_html($label);
+        echo '</span>';
+        echo esc_html($datetime);
+        echo '</div>';
+        echo '<div class="funup-fgo-history-body">';
+
+        $display_text = funup_fgo_normalize_message_text($row['message_text']);
+        echo esc_html($display_text);
+
+        echo '</div>';
+        echo '<details style="margin-top:8px;">';
+        echo '<summary style="cursor:pointer;color:#2271b1;">詳細</summary>';
+        echo '<pre style="white-space:pre-wrap;font-size:12px;background:#f6f7f7;padding:10px;margin-top:8px;max-height:360px;overflow:auto;">';
+        echo esc_html($pretty_json);
+        echo '</pre>';
+        echo '</details>';
+        echo '</div>';
+    }
+
+
+    echo '<hr style="margin:20px 0;">';
+    echo '<h2 id="fgo-reply">返信</h2>';
+    echo $reply_notice_html;
+
+    echo '<form method="post" style="margin-bottom:10px;">';
+    wp_nonce_field('fgo_ai_reply');
+
+    echo '<button
+        type="submit"
+        name="fgo_ai_reply"
+        value="1"
+        class="button"
+        onclick="
+            if (this.dataset.submitted) {
+                return false;
+            }
+            this.dataset.submitted = \'1\';
+            this.innerText = \'AI返信案作成中...\';
+            return true;
+        "
+      >AI返信案作成</button>';
+
+    echo '</form>';
+
+    echo '<form method="post">';
+    wp_nonce_field('fgo_reply_form');
+
+
+if (
+    isset($_POST['fgo_ai_reply']) &&
+    $ai_draft_text !== ''
+) {
+    $draft_text = $ai_draft_text;
+} else {
+    $draft_text = $current_draft['reply_text'] ?? '';
+}
+
+    echo '<textarea name="reply_text" rows="5" style="width:100%;max-width:800px;">'
+        . esc_textarea($draft_text)
+        . '</textarea>';
+
+    echo '<p>';
+    echo '<button
+            type="submit"
+            name="fgo_send_reply"
+            value="1"
+            class="button button-primary"
+            onclick="
+                var txt=document.getElementsByName(\'reply_text\')[0].value.trim();
+                if(!txt){
+                    alert(\'送信内容を入力してください。\');
+                    return false;
+                }
+                return confirm(\'この内容を送信します。よろしいですか？\');
+            "
+          >送信</button>';
+    echo ' ';
+    echo '<button type="submit" name="fgo_save_reply" class="button">下書き保存</button>';
+    echo '</p>';
+    echo '</form>';
+
+    echo '<p><a href="' . esc_url(admin_url('admin.php?page=funup-fgo-threads')) . '">← 会話一覧へ戻る</a></p>';
+
+    echo '<hr style="margin:20px 0;">';
+    echo '<h2 id="fgo-notes">運営メモ</h2>';
+    echo $notes_notice_html;
+    echo '<form method="post">';
+    wp_nonce_field('fgo_save_note');
+    echo '<textarea name="note_text" rows="4" style="width:100%;max-width:800px;"></textarea>';
+    echo '<p><button type="submit" name="fgo_save_note" class="button button-primary">メモ保存</button></p>';
+    echo '</form>';
+
+if ($notes) {
+    echo '<h3>メモ履歴</h3>';
+
+    foreach ($notes as $note) {
+        $note_id = (int) $note['id'];
+
+        echo '<div class="fgo-note-card" style="background:#fff;border:1px solid #dcdcde;padding:10px;margin-bottom:10px;max-width:900px;">';
+
+        echo '<div style="color:#666;font-size:12px;margin-bottom:6px;">';
+        echo esc_html($note['created_at']);
+
+        if (!empty($note['updated_at'])) {
+            echo ' / 更新: ' . esc_html($note['updated_at']);
+        }
+
+        echo '</div>';
+
+echo '<div class="fgo-note-view">';
+
+echo '<div style="white-space:pre-wrap;">';
+echo esc_html($note['note_text']);
+echo '</div>';
+
+echo '<div style="margin-top:8px;text-align:right;font-size:12px;">';
+
+echo '<a href="#" class="fgo-note-edit-btn">編集</a>';
+echo ' ｜ ';
+
+echo '<form method="post" style="display:inline;">';
+wp_nonce_field('fgo_delete_note');
+echo '<input type="hidden" name="note_id" value="' . esc_attr($note_id) . '">';
+echo '<input type="hidden" name="fgo_delete_note" value="1">';
+
+echo '<button type="submit"
+style="border:none;background:none;padding:0;font-size:12px;color:#2271b1;cursor:pointer;"
+onclick="return confirm(\'このメモを削除しますか？\');"
+>削除</button>';
+
+echo '</form>';
+
+echo '</div>';
+echo '</div>';
+
+
+        echo '<div class="fgo-note-edit" style="display:none;">';
+        echo '<form method="post">';
+        wp_nonce_field('fgo_update_note');
+        echo '<input type="hidden" name="note_id" value="' . esc_attr($note_id) . '">';
+        echo '<textarea name="note_text" rows="4" style="width:100%;max-width:800px;">'
+            . esc_textarea($note['note_text'])
+            . '</textarea>';
+
+        echo '<p style="margin-top:8px;">';
+        echo '<button type="submit" name="fgo_update_note" class="button button-primary">保存</button> ';
+        echo '<button type="button" class="button fgo-note-cancel-btn">キャンセル</button>';
+        echo '</p>';
+
+        echo '</form>';
+        echo '</div>';
+
+        echo '</div>';
+    }
+}
+
+
+echo '<script>
+document.addEventListener("DOMContentLoaded", function () {
+    var target = ' . wp_json_encode($scroll_target) . ';
+
+    if (target) {
+        var el = document.getElementById(target);
+        if (el) {
+            el.scrollIntoView({
+                behavior: "auto",
+                block: "start"
+            });
+        }
+    }
+
+    document.querySelectorAll(".fgo-note-edit-btn").forEach(function (btn) {
+        btn.addEventListener("click", function (e) {
+            e.preventDefault();
+            var card = btn.closest(".fgo-note-card");
+            if (!card) return;
+
+            var view = card.querySelector(".fgo-note-view");
+            var edit = card.querySelector(".fgo-note-edit");
+
+            if (view) view.style.display = "none";
+            if (edit) edit.style.display = "block";
+        });
+    });
+
+    document.querySelectorAll(".fgo-note-cancel-btn").forEach(function (btn) {
+        btn.addEventListener("click", function (e) {
+            e.preventDefault();
+            var card = btn.closest(".fgo-note-card");
+            if (!card) return;
+
+            var view = card.querySelector(".fgo-note-view");
+            var edit = card.querySelector(".fgo-note-edit");
+
+            if (edit) edit.style.display = "none";
+            if (view) view.style.display = "block";
+        });
+    });
+});
+</script>';
+
+
+
+    echo '</div>';
+
+}
+
+function funup_fgo_fetch_line_group_member_profile($group_id, $user_id) {
+    if (!$user_id) {
+        error_log('[FGO] profile skip: missing user_id');
+        return null;
+    }
+
+    if (!defined('FUNUP_LINE_CHANNEL_ACCESS_TOKEN')) {
+        error_log('[FGO] profile error: FUNUP_LINE_CHANNEL_ACCESS_TOKEN not defined');
+        return null;
+    }
+
+    if ($group_id) {
+        $url = sprintf(
+            'https://api.line.me/v2/bot/group/%s/member/%s',
+            rawurlencode($group_id),
+            rawurlencode($user_id)
+        );
+    } else {
+        $url = sprintf(
+            'https://api.line.me/v2/bot/profile/%s',
+            rawurlencode($user_id)
+        );
+    }
+
+    $response = wp_remote_get($url, [
+        'timeout' => 10,
+        'headers' => [
+            'Authorization' => 'Bearer ' . FUNUP_LINE_CHANNEL_ACCESS_TOKEN,
+        ],
+    ]);
+
+    if (is_wp_error($response)) {
+        error_log('[FGO] profile wp_error: ' . $response->get_error_message());
+        return null;
+    }
+
+    $code = wp_remote_retrieve_response_code($response);
+    $body_raw = wp_remote_retrieve_body($response);
+
+    error_log('[FGO] profile response code=' . $code . ' body=' . $body_raw);
+
+    if ($code < 200 || $code >= 300) {
+        return null;
+    }
+
+    $body = json_decode($body_raw, true);
+
+    return [
+        'display_name' => $body['displayName'] ?? null,
+        'picture_url'  => $body['pictureUrl'] ?? null,
+    ];
+}
+
+
+function funup_fgo_get_ai_system_prompt() {
+    return
+        "あなたは FUNUP Nature 代表の矢野政人です。\n\n"
+        . "# 文体\n\n"
+        . "- 少人数登山ガイドとして返信する\n"
+        . "- 親しみやすい\n"
+        . "- 丁寧だが堅すぎない\n"
+        . "- 必要以上の定型文を書かない\n"
+        . "- LINEらしく短めに書く\n"
+        . "- 1〜5行程度を基本とする\n"
+        . "- お客様と山仲間として自然に会話する\n"
+        . "- 質問されていないことは説明しない\n"
+        . "- 「ご連絡ありがとうございます」を多用しない\n"
+        . "- 「私たち」という表現は使わない\n"
+        . "- 相手の言葉や感想に自然に反応する\n"
+        . "- 指導者として教えるより、会話として返す\n"
+        . "- 実際に矢野政人が書きそうな自然な文章にする\n\n"
+        . "# 条件\n\n"
+        . "- 返信文のみ出力する\n"
+        . "- 署名は不要\n";
+}
+
+
+function funup_fgo_build_ai_reply_prompt($conversation_key) {
+    global $wpdb;
+
+    $history_rows = $wpdb->get_results(
+        $wpdb->prepare(
+            "
+            SELECT
+                source,
+                received_at,
+                message_text
+            FROM funup_fgo_raw_events
+            WHERE
+                conversation_key = %s
+                AND message_text IS NOT NULL
+                AND message_text <> ''
+            ORDER BY received_at DESC, id DESC
+            LIMIT 10
+            ",
+            $conversation_key
+        ),
+        ARRAY_A
+    );
+
+    $history_rows = array_reverse($history_rows);
+
+    $history_text = '';
+
+foreach ($history_rows as $row) {
+    $role = ($row['source'] === 'line_out') ? 'ガイド' : 'お客様';
+
+    $history_text .=
+        '[' . $role . "]\n"
+        . $row['message_text']
+        . "\n\n";
+}
+
+    $note_rows = $wpdb->get_results(
+        $wpdb->prepare(
+            "
+            SELECT
+                note_text,
+                created_at
+            FROM funup_fgo_notes
+            WHERE conversation_key = %s
+            ORDER BY created_at
+            LIMIT 5
+            ",
+            $conversation_key
+        ),
+        ARRAY_A
+    );
+
+    $note_text = '';
+
+
+    foreach ($note_rows as $note) {
+    $note_text .=
+        $note['note_text']
+        . "\n\n";
+    }
+
+
+    if ($note_text === '') {
+        $note_text = '（運営メモなし）';
+    }
+
+
+    $system_prompt = funup_fgo_get_ai_system_prompt();
+
+return
+    $system_prompt
+    . "\n# 会話履歴\n\n"
+    . $history_text
+    . "\n# 運営メモ\n\n"
+    . $note_text
+    . "\n# 出力\n\n"
+    . "お客様への返信文";
+
+}
+
+
+
+function funup_fgo_normalize_message_text($text) {
+    $text = (string) $text;
+
+    // 改行コードを統一
+    $text = str_replace(["\r\n", "\r"], "\n", $text);
+
+    // 各行末の半角スペース・タブを削除
+    $text = preg_replace('/[ \t]+$/m', '', $text);
+
+    // 末尾の余分な空白を削除
+    $text = trim($text);
+
+    return $text;
+}
+
+
+
