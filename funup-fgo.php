@@ -269,6 +269,32 @@ add_action('admin_menu', function () {
 
 });
 
+function funup_fgo_legacy_migration_notice_html() {
+    $core_url = home_url('/fgo/conversations/');
+
+    return '<div class="notice notice-warning"><p>'
+        . '<strong>この画面は旧FGO画面です。</strong><br>'
+        . '今後の操作は <a href="' . esc_url($core_url) . '">/fgo/conversations/</a> を利用してください。<br>'
+        . '旧画面では返信・AI返信・メモ更新などの操作を停止しています。'
+        . '</p></div>';
+}
+
+function funup_fgo_legacy_blocked_notice_html() {
+    return '<div class="fgo-inline-notice fgo-inline-notice-warning"><p>旧画面ではこの操作は停止しました。新しいFGO画面を使ってください。</p></div>';
+}
+
+function funup_fgo_log_legacy_ui_blocked_action($action) {
+    $payload = [
+        'action'          => (string)$action,
+        'status'          => 'blocked',
+        'current_user_id' => get_current_user_id(),
+        'timestamp'       => current_time('mysql'),
+        'page'            => isset($_GET['page']) ? sanitize_text_field(wp_unslash($_GET['page'])) : '',
+    ];
+
+    error_log('FUNUP_FGO_LEGACY_UI_USED ' . wp_json_encode($payload, JSON_UNESCAPED_UNICODE));
+}
+
 
 /**
  * Admin page
@@ -299,6 +325,7 @@ function funup_fgo_render_logs_page() {
 
     echo '<div class="wrap">';
     echo '<h1>FGO受信ログ</h1>';
+    echo funup_fgo_legacy_migration_notice_html();
 
     echo '<table class="widefat fixed striped">';
     echo '<thead>';
@@ -394,6 +421,7 @@ function funup_fgo_render_threads_page() {
 
     echo '<div class="wrap">';
     echo '<h1>FGO会話一覧</h1>';
+    echo funup_fgo_legacy_migration_notice_html();
 
     echo '<style>
     .funup-fgo-thread {
@@ -569,6 +597,32 @@ function funup_fgo_render_thread_detail_page() {
     $top_notice_html = '';
     $reply_notice_html = '';
     $notes_notice_html = '';
+    $blocked_actions = [];
+    $blocked_action_map = [
+        'fgo_send_reply'  => 'reply_send',
+        'fgo_ai_reply'    => 'ai_reply',
+        'fgo_ai_polish'   => 'ai_polish',
+        'fgo_save_note'   => 'note_save',
+        'fgo_update_note' => 'note_update',
+        'fgo_delete_note' => 'note_delete',
+    ];
+
+    foreach ($blocked_action_map as $post_key => $action_name) {
+        if (!isset($_POST[$post_key])) {
+            continue;
+        }
+
+        $blocked_actions[$post_key] = true;
+        funup_fgo_log_legacy_ui_blocked_action($action_name);
+
+        if (strpos($post_key, 'note') !== false) {
+            $scroll_target = 'fgo-notes';
+            $notes_notice_html = funup_fgo_legacy_blocked_notice_html();
+        } else {
+            $scroll_target = 'fgo-reply';
+            $reply_notice_html = funup_fgo_legacy_blocked_notice_html();
+        }
+    }
 
     if (
         isset($_POST['funup_fgo_update_status']) &&
@@ -599,6 +653,7 @@ function funup_fgo_render_thread_detail_page() {
 
 
     if (
+        empty($blocked_actions['fgo_save_note']) &&
         isset($_POST['fgo_save_note']) &&
         check_admin_referer('fgo_save_note')
     ) {
@@ -630,6 +685,7 @@ function funup_fgo_render_thread_detail_page() {
 
 
     if (
+        empty($blocked_actions['fgo_update_note']) &&
         isset($_POST['fgo_update_note']) &&
         check_admin_referer('fgo_update_note')
     ) {
@@ -664,6 +720,7 @@ function funup_fgo_render_thread_detail_page() {
 
 
     if (
+        empty($blocked_actions['fgo_delete_note']) &&
         isset($_POST['fgo_delete_note']) &&
         check_admin_referer('fgo_delete_note')
     ) {
@@ -771,6 +828,7 @@ function funup_fgo_render_thread_detail_page() {
 
 
     if (
+        empty($blocked_actions['fgo_ai_polish']) &&
         isset($_POST['fgo_ai_polish']) &&
         check_admin_referer('fgo_reply_form')
     ) {
@@ -876,6 +934,7 @@ function funup_fgo_render_thread_detail_page() {
 
 
     if (
+        empty($blocked_actions['fgo_ai_reply']) &&
         isset($_POST['fgo_ai_reply']) &&
         check_admin_referer('fgo_ai_reply')
     ) {
@@ -1012,6 +1071,7 @@ function funup_fgo_render_thread_detail_page() {
 
 
     if (
+        empty($blocked_actions['fgo_send_reply']) &&
         isset($_POST['fgo_send_reply']) &&
         check_admin_referer('fgo_reply_form')
     ) {
@@ -1257,6 +1317,7 @@ function funup_fgo_render_thread_detail_page() {
 
     echo '<div class="wrap funup-fgo-detail-wrap">';
     echo '<h1>FGO会話詳細</h1>';
+    echo funup_fgo_legacy_migration_notice_html();
     echo $top_notice_html;
 
     if ($thread) {
@@ -1458,28 +1519,7 @@ function funup_fgo_render_thread_detail_page() {
     echo '<h2 id="fgo-reply">返信</h2>';
     echo $reply_notice_html;
 
-    echo '<form method="post" style="margin-bottom:10px;">';
-    wp_nonce_field('fgo_ai_reply');
-
-    echo '<button
-        type="submit"
-        name="fgo_ai_reply"
-        value="1"
-        class="button"
-        onclick="
-            if (this.dataset.submitted) {
-                return false;
-            }
-            this.dataset.submitted = \'1\';
-            this.innerText = \'AI返信案作成中...\';
-            return true;
-        "
-      >AI返信案作成</button>';
-
-    echo '</form>';
-
-    echo '<form method="post">';
-    wp_nonce_field('fgo_reply_form');
+    echo '<div class="fgo-inline-notice fgo-inline-notice-info"><p>返信・AI返信・AI整形は旧画面で停止中です。新しいFGO画面で操作してください。</p></div>';
 
 
     if (
@@ -1497,7 +1537,7 @@ function funup_fgo_render_thread_detail_page() {
         $draft_text = $current_draft['reply_text'] ?? '';
     }
 
-    echo '<textarea id="fgo-reply-textarea" name="reply_text" rows="5" style="width:100%;max-width:800px;">'
+    echo '<textarea id="fgo-reply-textarea" rows="5" style="width:100%;max-width:800px;" disabled>'
         . esc_textarea($draft_text)
         . '</textarea>';
 
@@ -1531,51 +1571,19 @@ function funup_fgo_render_thread_detail_page() {
         echo '</div>';
     }
 
-    echo '<p>';
-    echo '<button type="submit" name="fgo_ai_polish" value="standard" class="button fgo-ai-polish-button">AIで整える</button>';
-    echo ' ';
-    echo '<button type="submit" name="fgo_ai_polish" value="shorter" class="button fgo-ai-polish-button">もっと短く</button>';
-    echo ' ';
-    echo '<button type="submit" name="fgo_ai_polish" value="softer" class="button fgo-ai-polish-button">柔らかく</button>';
-    echo ' ';
-    echo '<button type="submit" name="fgo_ai_polish" value="polite" class="button fgo-ai-polish-button">少し丁寧に</button>';
-    echo '</p><p>';
-    echo '<button
-            type="submit"
-            name="fgo_send_reply"
-            value="1"
-            class="button button-primary"
-            onclick="
-                var txt=document.getElementsByName(\'reply_text\')[0].value.trim();
-                if(!txt){
-                    alert(\'送信内容を入力してください。\');
-                    return false;
-                }
-                return confirm(\'この内容を送信します。よろしいですか？\');
-            "
-          >送信</button>';
-    echo ' ';
-    echo '<button type="submit" name="fgo_save_reply" class="button">下書き保存</button>';
-    echo '</p>';
-    echo '</form>';
+    echo '<p style="color:#666;">この旧画面では返信系フォームを非表示にしています。</p>';
 
     echo '<p><a href="' . esc_url(admin_url('admin.php?page=funup-fgo-threads')) . '">← 会話一覧へ戻る</a></p>';
 
     echo '<hr style="margin:20px 0;">';
     echo '<h2 id="fgo-notes">運営メモ</h2>';
     echo $notes_notice_html;
-    echo '<form method="post">';
-    wp_nonce_field('fgo_save_note');
-    echo '<textarea name="note_text" rows="4" style="width:100%;max-width:800px;"></textarea>';
-    echo '<p><button type="submit" name="fgo_save_note" class="button button-primary">メモ保存</button></p>';
-    echo '</form>';
+    echo '<div class="fgo-inline-notice fgo-inline-notice-info"><p>メモの保存・更新・削除は旧画面で停止中です。新しいFGO画面で操作してください。</p></div>';
 
 if ($notes) {
     echo '<h3>メモ履歴</h3>';
 
     foreach ($notes as $note) {
-        $note_id = (int) $note['id'];
-
         echo '<div class="fgo-note-card" style="background:#fff;border:1px solid #dcdcde;padding:10px;margin-bottom:10px;max-width:900px;">';
 
         echo '<div style="color:#666;font-size:12px;margin-bottom:6px;">';
@@ -1592,43 +1600,7 @@ echo '<div class="fgo-note-view">';
 echo '<div style="white-space:pre-wrap;">';
 echo esc_html($note['note_text']);
 echo '</div>';
-
-echo '<div style="margin-top:8px;text-align:right;font-size:12px;">';
-
-echo '<a href="#" class="fgo-note-edit-btn">編集</a>';
-echo ' ｜ ';
-
-echo '<form method="post" style="display:inline;">';
-wp_nonce_field('fgo_delete_note');
-echo '<input type="hidden" name="note_id" value="' . esc_attr($note_id) . '">';
-echo '<input type="hidden" name="fgo_delete_note" value="1">';
-
-echo '<button type="submit"
-style="border:none;background:none;padding:0;font-size:12px;color:#2271b1;cursor:pointer;"
-onclick="return confirm(\'このメモを削除しますか？\');"
->削除</button>';
-
-echo '</form>';
-
 echo '</div>';
-echo '</div>';
-
-
-        echo '<div class="fgo-note-edit" style="display:none;">';
-        echo '<form method="post">';
-        wp_nonce_field('fgo_update_note');
-        echo '<input type="hidden" name="note_id" value="' . esc_attr($note_id) . '">';
-        echo '<textarea name="note_text" rows="4" style="width:100%;max-width:800px;">'
-            . esc_textarea($note['note_text'])
-            . '</textarea>';
-
-        echo '<p style="margin-top:8px;">';
-        echo '<button type="submit" name="fgo_update_note" class="button button-primary">保存</button> ';
-        echo '<button type="button" class="button fgo-note-cancel-btn">キャンセル</button>';
-        echo '</p>';
-
-        echo '</form>';
-        echo '</div>';
 
         echo '</div>';
     }
@@ -2395,6 +2367,7 @@ function funup_fgo_render_ai_usage_page() {
 
     echo '<div class="wrap">';
     echo '<h1>FGO AI利用状況</h1>';
+    echo funup_fgo_legacy_migration_notice_html();
 
     echo '<h2>AI返信案の採用状況</h2>';
     echo '<table class="widefat striped" style="max-width:900px;">';
