@@ -295,6 +295,68 @@ function funup_fgo_log_legacy_ui_blocked_action($action) {
     error_log('FUNUP_FGO_LEGACY_UI_USED ' . wp_json_encode($payload, JSON_UNESCAPED_UNICODE));
 }
 
+function funup_fgo_log_legacy_ui_redirect($page, $target_url) {
+    $payload = [
+        'action'          => 'legacy_admin_redirect',
+        'status'          => 'redirected',
+        'page'            => (string)$page,
+        'target_url'      => (string)$target_url,
+        'current_user_id' => get_current_user_id(),
+        'timestamp'       => current_time('mysql'),
+    ];
+
+    error_log('FUNUP_FGO_LEGACY_UI_USED ' . wp_json_encode($payload, JSON_UNESCAPED_UNICODE));
+}
+
+// Phase B: Hide legacy admin menus while keeping callbacks available for direct URL redirects.
+function funup_fgo_phase_b_hide_legacy_admin_menu() {
+    remove_menu_page('funup-fgo-threads');
+    remove_submenu_page('funup-fgo-threads', 'funup-fgo-threads');
+    remove_submenu_page('funup-fgo-threads', 'funup-fgo-logs');
+    remove_submenu_page('funup-fgo-threads', 'funup-fgo-ai-usage');
+}
+add_action('admin_menu', 'funup_fgo_phase_b_hide_legacy_admin_menu', 999);
+
+// Phase B: Redirect direct access from legacy admin pages to funup-core screens.
+function funup_fgo_phase_b_redirect_legacy_admin_page() {
+    if (!is_admin() || wp_doing_ajax()) {
+        return;
+    }
+
+    $page = isset($_GET['page']) ? sanitize_key(wp_unslash($_GET['page'])) : '';
+    if ($page === '') {
+        return;
+    }
+
+    $target_url = '';
+    if ($page === 'funup-fgo-threads') {
+        $target_url = home_url('/fgo/conversations/');
+    } elseif ($page === 'funup-fgo-thread-detail') {
+        $conversation_key = isset($_GET['conversation_key']) ? sanitize_text_field((string)wp_unslash($_GET['conversation_key'])) : '';
+        if ($conversation_key !== '' && preg_match('/^[A-Za-z0-9:_-]+$/', $conversation_key) === 1) {
+            $target_url = add_query_arg(
+                ['conversation_key' => $conversation_key],
+                home_url('/fgo/conversations/')
+            );
+        } else {
+            $target_url = home_url('/fgo/conversations/');
+        }
+    } elseif ($page === 'funup-fgo-logs') {
+        $target_url = home_url('/fgo/logs/');
+    } elseif ($page === 'funup-fgo-ai-usage') {
+        $target_url = home_url('/fgo/ai-usage/');
+    }
+
+    if ($target_url === '') {
+        return;
+    }
+
+    funup_fgo_log_legacy_ui_redirect($page, $target_url);
+    wp_safe_redirect($target_url);
+    exit;
+}
+add_action('init', 'funup_fgo_phase_b_redirect_legacy_admin_page', 1);
+
 
 /**
  * Admin page
