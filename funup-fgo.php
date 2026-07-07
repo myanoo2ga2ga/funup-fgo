@@ -176,46 +176,78 @@ return [
     register_rest_route('funup-fgo/v1', '/events', [
         'methods'  => 'GET',
         'permission_callback' => '__return_true',
-        'callback' => function($request) {
-
-            global $wpdb;
-
-            $limit = (int) $request->get_param('limit');
-            if ($limit <= 0 || $limit > 100) {
-                $limit = 20;
-            }
-
-            $rows = $wpdb->get_results(
-                $wpdb->prepare(
-                    "
-                    SELECT
-                        id,
-                        source,
-                        received_at,
-                        event_type,
-                        group_id,
-                        user_id,
-                        conversation_key,
-                        message_text,
-                        created_at
-                    FROM funup_fgo_raw_events
-                    ORDER BY id DESC
-                    LIMIT %d
-                    ",
-                    $limit
-                ),
-                ARRAY_A
-            );
-
-            return [
-                'ok' => true,
-                'count' => count($rows),
-                'events' => $rows
-            ];
-        }
+        'callback' => 'funup_fgo_events_deprecated_callback'
     ]);
 
 });
+
+function funup_fgo_log_legacy_api_used($route) {
+    $payload = [
+        'action'          => 'deprecated_api_access',
+        'status'          => 'gone_410',
+        'route'           => (string)$route,
+        'page'            => isset($_GET['page']) ? sanitize_text_field(wp_unslash($_GET['page'])) : '',
+        'remote_addr'     => isset($_SERVER['REMOTE_ADDR']) ? sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR'])) : '',
+        'user_agent'      => isset($_SERVER['HTTP_USER_AGENT']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_USER_AGENT'])) : '',
+        'current_user_id' => get_current_user_id(),
+        'timestamp'       => current_time('mysql'),
+    ];
+
+    error_log('FUNUP_FGO_LEGACY_API_USED ' . wp_json_encode($payload, JSON_UNESCAPED_UNICODE));
+}
+
+// Rollback helper: legacy /events response payload kept for quick re-enable.
+function funup_fgo_events_legacy_payload($request) {
+    global $wpdb;
+
+    $limit = (int) $request->get_param('limit');
+    if ($limit <= 0 || $limit > 100) {
+        $limit = 20;
+    }
+
+    $rows = $wpdb->get_results(
+        $wpdb->prepare(
+            "
+            SELECT
+                id,
+                source,
+                received_at,
+                event_type,
+                group_id,
+                user_id,
+                conversation_key,
+                message_text,
+                created_at
+            FROM funup_fgo_raw_events
+            ORDER BY id DESC
+            LIMIT %d
+            ",
+            $limit
+        ),
+        ARRAY_A
+    );
+
+    return [
+        'ok' => true,
+        'count' => count($rows),
+        'events' => $rows,
+    ];
+}
+
+function funup_fgo_events_deprecated_callback($request) {
+    $route = is_object($request) && method_exists($request, 'get_route')
+        ? (string)$request->get_route()
+        : '/funup-fgo/v1/events';
+
+    funup_fgo_log_legacy_api_used($route);
+
+    return new WP_REST_Response([
+        'ok' => false,
+        'error' => 'deprecated_endpoint',
+        'message' => 'This endpoint has been retired. Use funup-core FGO screens instead.',
+        'replacement' => '/fgo/logs/',
+    ], 410);
+}
 
 /**
  * Admin menu
